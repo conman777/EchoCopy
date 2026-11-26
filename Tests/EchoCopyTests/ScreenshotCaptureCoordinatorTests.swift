@@ -364,6 +364,16 @@ final class ScreenshotCaptureCoordinatorTests: XCTestCase {
         )
     }
 
+    func testSavedScreenshotFileIsIgnoredOnceByFallbackMonitor() {
+        let defaults = makeUserDefaults()
+        let coordinator = ScreenshotCaptureCoordinator(userDefaults: defaults)
+        let url = URL(fileURLWithPath: "/tmp/Screenshot 2026-11-26 at 13.00.00.png")
+
+        coordinator.recordSavedFile(url)
+        XCTAssertTrue(coordinator.consumeSavedFile(url))
+        XCTAssertFalse(coordinator.consumeSavedFile(url))
+    }
+
     private func makeUserDefaults() -> UserDefaults {
         let suiteName = "EchoCopyTests.ScreenshotCapture.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!

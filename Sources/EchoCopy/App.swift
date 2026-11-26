@@ -143,6 +143,10 @@ struct ClipboardItem: Codable, Identifiable, Sendable {
         }
     }
 
+    var isPotentialPassword: Bool {
+        SensitiveContentDetector.isPotentialPassword(self)
+    }
+
     private func boundedPreview(
         characterLimit: Int,
         stopsAtFirstNewline: Bool
@@ -802,12 +806,27 @@ class ClipboardMonitor {
             }
 
             let savedScreenshot = screenshotSaveRequest.flatMap {
-                ScreenshotFileSaver.save(imageData: imageData, request: $0)
+                ScreenshotFileSaver.save(
+                    imageData: imageData,
+                    request: $0,
+                    onWillSaveFile: { [weak self] url in
+                        self?.screenshotCoordinator.recordSavedFile(url)
+                    }
+                )
+            }
+            let preparedImageData = savedScreenshot?.imageData ?? imageData
+            let savedFileURL = savedScreenshot?.fileURL
+            if screenshotSaveRequest != nil {
+                DispatchQueue.main.async {
+                    ScreenshotFloatingThumbnailController.shared.show(
+                        imageData: preparedImageData,
+                        fileURL: savedFileURL
+                    )
+                }
             }
             guard shouldAddToHistory else { return }
 
-            let preparedImageData = savedScreenshot?.imageData ?? imageData
-            let preparedFilename = savedScreenshot?.fileURL.lastPathComponent ?? filename
+            let preparedFilename = savedFileURL?.lastPathComponent ?? filename
             guard let item = self.history.makeImageItem(
                 preparedImageData,
                 filename: preparedFilename
@@ -950,6 +969,15 @@ struct MenuBarHistoryRow: View {
     let onPaste: () -> Void
     let onTogglePin: () -> Void
     @State private var isHovered = false
+    @State private var isRevealed = false
+
+    private var isPotentialPassword: Bool {
+        item.isPotentialPassword
+    }
+
+    private var isBlurred: Bool {
+        isPotentialPassword && !isRevealed
+    }
 
     private var preview: String {
         let flattened = item.menuPreview
@@ -965,30 +993,46 @@ struct MenuBarHistoryRow: View {
     var body: some View {
         HStack(spacing: 0) {
             Button(action: onPaste) {
-                Text("\(index + 1). \(preview)")
-                    .font(.system(size: 13))
-                    .foregroundColor(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(height: MenuBarHistoryView.rowHeight)
-                    .contentShape(Rectangle())
+                HStack(spacing: 0) {
+                    Text("\(index + 1). ")
+                        .font(.system(size: 13).monospacedDigit())
+                        .foregroundColor(.secondary)
+
+                    Text(preview)
+                        .font(.system(size: 13))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .sensitiveConcealment(isBlurred)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: MenuBarHistoryView.rowHeight)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("\(index + 1). \(preview)")
+            .accessibilityLabel(isBlurred ? "\(index + 1). Hidden potential password" : "\(index + 1). \(preview)")
             .accessibilityHint("Pastes this item into the previous app")
             .accessibilityAction(named: item.isPinned ? "Unpin" : "Pin", onTogglePin)
 
-            Button(action: onTogglePin) {
-                Image(systemName: item.isPinned ? "pin.fill" : "pin")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(item.isPinned ? .orange : .secondary)
-                    .frame(width: 26, height: MenuBarHistoryView.rowHeight)
-                    .contentShape(Rectangle())
+            if isPotentialPassword {
+                RowAccessoryButton(
+                    systemImage: isRevealed ? "eye.slash" : "eye",
+                    tint: .secondary,
+                    help: isRevealed ? "Hide potential password" : "Reveal potential password",
+                    action: { isRevealed.toggle() }
+                )
+                .opacity(isHovered || isRevealed ? 1 : 0.55)
+                .accessibilityLabel(isRevealed ? "Hide potential password" : "Reveal potential password")
             }
-            .buttonStyle(.plain)
+
+            RowAccessoryButton(
+                systemImage: item.isPinned ? "pin.fill" : "pin",
+                tint: item.isPinned ? .orange : .secondary,
+                help: item.isPinned ? "Unpin item" : "Pin item",
+                action: onTogglePin
+            )
             .opacity(isHovered || item.isPinned ? 1 : 0)
-            .help(item.isPinned ? "Unpin item" : "Pin item")
+            .allowsHitTesting(isHovered || item.isPinned)
             // VoiceOver reaches pinning through the row's named action, so the
             // mostly-invisible icon would only add a duplicate stop per row.
             .accessibilityHidden(true)
@@ -997,10 +1041,20 @@ struct MenuBarHistoryRow: View {
         .padding(.trailing, 6)
         .frame(height: MenuBarHistoryView.rowHeight)
         .frame(maxWidth: .infinity)
-        .background(isHovered ? Color.primary.opacity(0.08) : Color.clear)
+        .background(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(isHovered ? Color.primary.opacity(0.08) : Color.clear)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+        )
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
         .contextMenu {
+            if isPotentialPassword {
+                Button(isRevealed ? "Hide" : "Reveal") {
+                    isRevealed.toggle()
+                }
+            }
             Button(item.isPinned ? "Unpin" : "Pin", action: onTogglePin)
         }
     }
@@ -1021,7 +1075,6 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
         self.appDelegate = appDelegate
         super.init()
         setupMenuBar()
-        // History views are only constructed after Touch ID succeeds.
         observeHistorySize()
     }
 
@@ -1047,11 +1100,11 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
         let content = MenuBarHistoryView(
             history: history,
             onPaste: { [weak self] item in
-                self?.appDelegate?.pasteHistoryItem(item)
                 self?.closePopover()
+                self?.appDelegate?.pasteHistoryItem(item)
             },
             onOpenWindow: { [weak self] in
-                self?.closePopover(lockHistory: false)
+                self?.closePopover()
                 self?.appDelegate?.showMainWindow()
             },
             onPrepareForSettings: { [weak self] in
@@ -1065,7 +1118,7 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
 
         popover.behavior = .transient
         popover.delegate = self
-        popover.animates = false
+        popover.animates = true
         popover.contentViewController = NSHostingController(rootView: content)
         updatePopoverSize(for: history.items.count)
     }
@@ -1086,7 +1139,7 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
     }
 
     @objc private func togglePopover() {
-        guard let button = statusItem?.button else { return }
+        guard let button = statusItem?.button, let history else { return }
 
         if popover.isShown {
             closePopover()
@@ -1094,19 +1147,12 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
         }
 
         appDelegate?.prepareForHistoryInteraction()
-        appDelegate?.authenticateHistoryAccess { [weak self, weak button] in
-            guard let self, let button, let history = self.history else { return }
-            self.setupPopover(history: history)
-            self.popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        }
+        setupPopover(history: history)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
 
-    private var transferringToWindow = false
-
-    func closePopover(lockHistory: Bool = true) {
-        transferringToWindow = !lockHistory
+    func closePopover() {
         popover.performClose(nil)
-        transferringToWindow = false
     }
 
     func popoverDidShow(_ notification: Notification) {
@@ -1135,7 +1181,6 @@ class MenuBarManager: NSObject, NSPopoverDelegate {
         stopMonitoringClicks()
         // Release previews and accessibility content as soon as history closes.
         popover.contentViewController = nil
-        if !transferringToWindow { appDelegate?.historyAccess.lock() }
     }
 
     private func stopMonitoringClicks() {
@@ -1453,8 +1498,6 @@ class MenuBarWindowDelegate: NSObject, NSWindowDelegate {
 
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
-    let historyAccess = HistoryAccessController()
-    private var historyLockSubscription: AnyCancellable?
     @Published private(set) var accessibilityTrusted = true
     var mainWindow: NSWindow?
     var menuBarManager: MenuBarManager?
@@ -1500,15 +1543,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
         rememberCurrentExternalApplication()
 
-        historyLockSubscription = historyAccess.$isUnlocked.dropFirst().sink { [weak self] unlocked in
-            guard !unlocked else { return }
-            self?.mainWindow?.close()
-            self?.menuBarManager?.closePopover()
-        }
         menuBarManager = MenuBarManager(history: history, appDelegate: self)
-        updateAccessibilityStatus(AXIsProcessTrusted())
-        // Preserve the native screenshot shortcut and floating thumbnail.
-        // Saved screenshots are copied by the folder monitor below.
+        // Remap Shift-Command-3/4 to their clipboard variants so screenshots
+        // are available to paste immediately without waiting for the floating
+        // thumbnail to save to disk. Keep the folder monitor as a fallback for
+        // Shift-Command-5 or when Accessibility permission is not enabled.
+        shortcutHandler = GlobalShortcutHandler(appDelegate: self)
         if ProcessInfo.processInfo.environment["ECHOCOPY_DISABLE_GLOBAL_SHORTCUTS"] != "1" {
             let monitor = ScreenCaptureFileMonitor { [weak history] url in
                 let item = ClipboardItem(content: url.absoluteString, contentType: .file,
@@ -1521,7 +1561,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             }
             recordingMonitor = monitor
             monitor.start()
-            let screenshots = ScreenCaptureFileMonitor(screenshots: true) { [weak history] url in
+            let screenshots = ScreenCaptureFileMonitor(
+                screenshots: true,
+                shouldIgnore: { ScreenshotCaptureCoordinator.shared.consumeSavedFile($0) }
+            ) { [weak history] url in
                     let data = await Task.detached(priority: .utility) {
                         guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
                               size <= ClipboardPolicy.maxImageBytes else { return Data?.none }
@@ -1559,7 +1602,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     func applicationDidBecomeActive(_ notification: Notification) {
         // Accessibility changes are applied when the user returns from System
         // Settings, with no perpetual permission polling while EchoCopy idles.
-        updateAccessibilityStatus(AXIsProcessTrusted())
+        shortcutHandler?.refreshConfiguration()
     }
 
     func applicationShouldHandleReopen(
@@ -1584,7 +1627,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
                 if self.mainWindow === closedWindow {
                     self.mainWindow = nil
                 }
-                self.historyAccess.lock()
                 self.releaseClosedWindowResources()
             }
             windowDelegate = delegate
@@ -1639,29 +1681,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         )
     }
 
-    func authenticateHistoryAccess(then action: @escaping () -> Void) {
-        NSApp.activate(ignoringOtherApps: true)
-        historyAccess.unlock(onFailure: { message in
-            let alert = NSAlert()
-            alert.messageText = "EchoCopy history is locked"
-            alert.informativeText = message
-            alert.addButton(withTitle: "OK")
-            alert.runModal()
-        }, then: {
-            // Touch ID's system sheet can leave an accessory app inactive.
-            // Restore focus before constructing either authenticated view.
-            NSApp.activate(ignoringOtherApps: true)
-            action()
-        })
-    }
-
     @objc func showMainWindow() {
         rememberCurrentExternalApplication()
-        authenticateHistoryAccess { [weak self] in self?.showAuthenticatedMainWindow() }
-    }
-
-    private func showAuthenticatedMainWindow() {
-        guard historyAccess.isUnlocked else { return }
 
         if let window = mainWindow {
             configureWindow(window)
@@ -1693,7 +1714,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func pasteHistoryItem(_ item: ClipboardItem) {
-        guard historyAccess.isUnlocked else { return }
         rememberCurrentExternalApplication()
         guard PasteboardWriter.write(item, payloadStore: history?.historyStore) else { return }
         mainWindow?.close()
@@ -1701,7 +1721,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func copyHistoryItem(_ item: ClipboardItem) {
-        guard historyAccess.isUnlocked else { return }
         PasteboardWriter.write(item, payloadStore: history?.historyStore)
     }
 
@@ -1966,7 +1985,7 @@ struct AccessibilityGuidanceBanner: View {
     @ViewBuilder
     private func setupStep(_ number: Int, _ title: String, _ detail: String) -> some View {
         HStack(alignment: .top, spacing: 7) {
-            Image(systemName: "(number).circle.fill")
+            Image(systemName: "\(number).circle.fill")
                 .foregroundColor(.orange)
                 .font(.system(size: 13))
 
@@ -2236,8 +2255,20 @@ struct ClipboardItemRow: View {
     let history: ClipboardHistory
     let onPaste: (ClipboardItem) -> Void
     @State private var isHovered = false
+    @State private var isRevealed = false
+
+    private var isPotentialPassword: Bool {
+        item.isPotentialPassword
+    }
+
+    private var isBlurred: Bool {
+        isPotentialPassword && !isRevealed
+    }
 
     var contentIcon: String {
+        if isPotentialPassword {
+            return "key.fill"
+        }
         switch item.contentType {
         case .text: return "doc.text"
         case .image: return "photo"
@@ -2247,6 +2278,9 @@ struct ClipboardItemRow: View {
     }
 
     var iconColor: Color {
+        if isPotentialPassword {
+            return .gray
+        }
         switch item.contentType {
         case .text: return .blue
         case .image: return .purple
@@ -2288,32 +2322,11 @@ struct ClipboardItemRow: View {
                         Text("Image · \(item.timestamp.formatted(date: .omitted, time: .shortened))")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundColor(.secondary)
-
-                        if item.isPinned {
-                            Label("Pinned", systemImage: "pin.fill")
-                                .font(.system(size: 9, weight: .medium))
-                                .foregroundColor(.orange)
-                        }
                     }
 
                     Spacer(minLength: 4)
 
-                    if isHovered || item.isPinned {
-                        Button(action: { history.togglePin(for: item) }) {
-                            Image(systemName: item.isPinned ? "pin.fill" : "pin")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(item.isPinned ? .orange : .secondary)
-                                .frame(width: 26, height: 26)
-                                .background(
-                                    item.isPinned
-                                        ? Color.orange.opacity(0.1)
-                                        : Color.primary.opacity(0.05)
-                                )
-                                .clipShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(item.isPinned ? "Unpin" : "Pin")
-                    }
+                    pinButton
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
@@ -2330,44 +2343,40 @@ struct ClipboardItemRow: View {
                     }
                     .frame(width: 28, height: 28)
 
-                    VStack(alignment: .leading, spacing: 1) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(contentPreview)
                             .font(.system(size: 12, weight: .medium, design: .rounded))
                             .foregroundColor(.primary)
                             .lineLimit(1)
                             .truncationMode(.tail)
+                            .sensitiveConcealment(isBlurred)
 
-                        HStack(spacing: 6) {
+                        HStack(spacing: 4) {
                             Text(item.timestamp.formatted(date: .omitted, time: .shortened))
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(.secondary.opacity(0.6))
 
-                            if item.isPinned {
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 8))
-                                    .foregroundColor(.orange)
+                            if isPotentialPassword {
+                                Text("·")
+                                Text("Potential password")
                             }
                         }
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
                     }
 
                     Spacer(minLength: 4)
 
-                    if isHovered || item.isPinned {
-                        Button(action: { history.togglePin(for: item) }) {
-                            Image(systemName: item.isPinned ? "pin.fill" : "pin")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(item.isPinned ? .orange : .secondary)
-                                .frame(width: 24, height: 24)
-                                .background(
-                                    item.isPinned
-                                        ? Color.orange.opacity(0.1)
-                                        : Color.primary.opacity(0.05)
-                                )
-                                .clipShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(item.isPinned ? "Unpin" : "Pin")
+                    if isPotentialPassword {
+                        RowAccessoryButton(
+                            systemImage: isRevealed ? "eye.slash" : "eye",
+                            tint: .secondary,
+                            help: isRevealed ? "Hide potential password" : "Reveal potential password",
+                            background: isHovered || isRevealed ? Color.primary.opacity(0.06) : nil,
+                            action: { isRevealed.toggle() }
+                        )
                     }
+
+                    pinButton
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
@@ -2388,13 +2397,29 @@ struct ClipboardItemRow: View {
             pasteItem()
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(contentTypeLabel): \(contentPreview)")
+        .accessibilityLabel(isBlurred ? "Hidden potential password" : "\(contentTypeLabel): \(contentPreview)")
         .accessibilityHint("Pastes this item into the previous app")
         .accessibilityAddTraits(.isButton)
         .accessibilityAction {
             pasteItem()
         }
+        .accessibilityAction(named: item.isPinned ? "Unpin" : "Pin") {
+            history.togglePin(for: item)
+        }
+        .accessibilityActions {
+            if isPotentialPassword {
+                Button(isRevealed ? "Hide" : "Reveal") { isRevealed.toggle() }
+            }
+        }
         .contextMenu {
+            if isPotentialPassword {
+                Button {
+                    isRevealed.toggle()
+                } label: {
+                    Label(isRevealed ? "Hide" : "Reveal", systemImage: isRevealed ? "eye.slash" : "eye")
+                }
+            }
+
             Button {
                 pasteItem()
             } label: {
@@ -2423,8 +2448,59 @@ struct ClipboardItemRow: View {
         }
     }
 
+    private var pinButton: some View {
+        RowAccessoryButton(
+            systemImage: item.isPinned ? "pin.fill" : "pin",
+            tint: item.isPinned ? .orange : .secondary,
+            help: item.isPinned ? "Unpin" : "Pin",
+            background: item.isPinned ? Color.orange.opacity(0.12) : Color.primary.opacity(0.06),
+            action: { history.togglePin(for: item) }
+        )
+        // Reserve the slot so hovering never re-truncates the preview text.
+        .opacity(isHovered || item.isPinned ? 1 : 0)
+        .allowsHitTesting(isHovered || item.isPinned)
+    }
+
     private func pasteItem() {
         onPaste(item)
+    }
+}
+
+/// Small borderless icon button shared by history rows so the reveal and pin
+/// controls keep identical hit targets, glyph sizes and hover treatment.
+struct RowAccessoryButton: View {
+    let systemImage: String
+    let tint: Color
+    let help: String
+    var background: Color? = nil
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(tint)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(background ?? Color.clear))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+}
+
+extension View {
+    /// Frosts sensitive text in place. The blur is clipped to the text's own
+    /// frame so it never smears into neighbouring rows, labels or buttons.
+    func sensitiveConcealment(_ isConcealed: Bool) -> some View {
+        self
+            .blur(radius: isConcealed ? 4 : 0, opaque: false)
+            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Color.primary.opacity(isConcealed ? 0.06 : 0))
+            )
+            .animation(.easeInOut(duration: 0.15), value: isConcealed)
     }
 }
 
@@ -2435,6 +2511,8 @@ struct SettingsView: View {
     @EnvironmentObject var appDelegate: AppDelegate
     @AppStorage(ScreenshotCaptureCoordinator.automaticClipboardPreferenceKey)
     private var automaticallyCopyScreenshots = false
+    @AppStorage(ScreenshotFloatingThumbnailController.preferenceKey)
+    private var showFloatingScreenshotPreview = true
     @AppStorage(ScreenCaptureFileMonitor.preferenceKey)
     private var automaticallyCopyRecordings = false
     @State private var selectedTab = 0
@@ -2445,121 +2523,139 @@ struct SettingsView: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            // General Tab
-            VStack(alignment: .leading, spacing: 16) {
-                Text("General")
-                    .font(.system(size: 20, weight: .bold))
-
-                GroupBox("History Privacy") {
-                    Text("Saved history, including images and rich text, is encrypted with AES-256-GCM. Its key is kept in macOS Keychain. The system clipboard and separately saved screenshot files are outside this encryption.")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(8)
+            generalTab
+                .tabItem {
+                    Label("General", systemImage: "gearshape")
                 }
+                .tag(0)
 
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if !appDelegate.accessibilityTrusted {
-                            AccessibilityGuidanceBanner(appDelegate: appDelegate)
-                        }
-
-                        Toggle(
-                            "Add standard screenshots to EchoCopy",
-                            isOn: $automaticallyCopyScreenshots
-                        )
-
-                        Text(
-                            "Apple’s floating screenshot preview stays available. After macOS saves the image to your Screenshot location, EchoCopy copies it automatically. Copying may wait until the preview disappears or is dismissed."
-                        )
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                        Text("Folder access may be required. No screenshot shortcut remapping or Accessibility access is needed for automatic copying.")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if let monitor = appDelegate.screenshotFileMonitor {
-                            ScreenRecordingStatusView(monitor: monitor)
-                        }
-                    }
-                    .padding(8)
+            exclusionsTab
+                .tabItem {
+                    Label("Exclusions", systemImage: "shield")
                 }
+                .tag(1)
+        }
+        .frame(width: 520, height: 560)
+    }
 
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Toggle("Copy completed screen recordings", isOn: $automaticallyCopyRecordings)
-                        Text("New macOS screen recordings in your Screenshot save folder are copied as video file attachments after saving. Folder access may be required. The video file itself is not encrypted by EchoCopy.")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if let monitor = appDelegate.recordingMonitor {
-                            ScreenRecordingStatusView(monitor: monitor)
-                        }
-                    }
-                    .padding(8)
+    private var generalTab: some View {
+        Form {
+            if !appDelegate.accessibilityTrusted {
+                Section {
+                    AccessibilityGuidanceBanner(appDelegate: appDelegate)
+                        .listRowInsets(EdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6))
                 }
-                Spacer()
             }
-            .padding(20)
-            .tabItem {
-                Label("General", systemImage: "gearshape")
+
+            Section {
+                Toggle(isOn: $automaticallyCopyScreenshots) {
+                    SettingsLabel(
+                        "Add standard screenshots to EchoCopy",
+                        detail: "Shift-Command-3 and Shift-Command-4 captures are copied to your clipboard immediately for instant pasting, while still saving to your Screenshot location."
+                    )
+                }
+
+                Toggle(isOn: $showFloatingScreenshotPreview) {
+                    SettingsLabel(
+                        "Show floating screenshot preview",
+                        detail: "A small thumbnail appears in the bottom-right corner after each capture."
+                    )
+                }
+                .disabled(!automaticallyCopyScreenshots)
+
+                if let monitor = appDelegate.screenshotFileMonitor {
+                    ScreenRecordingStatusView(monitor: monitor)
+                }
+            } header: {
+                Text("Screenshots")
+            } footer: {
+                SettingsFooter("Uses Accessibility permission for instant copying. Saved screenshots from other capture tools are also picked up automatically.")
             }
-            .tag(0)
 
-            // App Exclusions Tab
-            VStack(alignment: .leading, spacing: 16) {
-                Text("App Exclusions")
-                    .font(.system(size: 20, weight: .bold))
+            Section {
+                Toggle(isOn: $automaticallyCopyRecordings) {
+                    SettingsLabel(
+                        "Copy completed screen recordings",
+                        detail: "New recordings in your Screenshot save folder are copied as video file attachments after saving. Folder access may be required."
+                    )
+                }
 
-            Text("Clipboard content from these apps will not be saved to history")
-                .font(.system(size: 12))
-                .foregroundColor(.secondary)
+                if let monitor = appDelegate.recordingMonitor {
+                    ScreenRecordingStatusView(monitor: monitor)
+                }
+            } header: {
+                Text("Screen Recordings")
+            } footer: {
+                SettingsFooter("Video files themselves are not encrypted by EchoCopy.")
+            }
 
-            // List of excluded apps
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
+            Section {
+                Label {
+                    Text("Saved history, including images and rich text, is encrypted with AES-256-GCM. Its key is kept in macOS Keychain.")
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "lock.shield")
+                        .foregroundColor(.accentColor)
+                }
+            } header: {
+                Text("History Privacy")
+            } footer: {
+                SettingsFooter("The system clipboard and separately saved screenshot files are outside this encryption.")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var exclusionsTab: some View {
+        Form {
+            Section {
+                if excludedAppNames.isEmpty {
+                    HStack {
+                        Spacer()
+                        VStack(spacing: 6) {
+                            Image(systemName: "shield")
+                                .font(.system(size: 22))
+                                .foregroundColor(.secondary.opacity(0.6))
+                            Text("No excluded apps")
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.vertical, 16)
+                        Spacer()
+                    }
+                } else {
                     ForEach(excludedAppNames, id: \.self) { name in
-                        HStack {
+                        HStack(spacing: 8) {
                             Image(systemName: "shield.fill")
-                                .foregroundColor(.blue)
+                                .foregroundColor(.accentColor)
                                 .font(.system(size: 12))
+                                .frame(width: 16)
 
                             Text(name)
-                                .font(.system(size: 13))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
 
                             Spacer()
 
-                            Button(action: {
-                                let matchingBundleIDs = history.excludedApps.filter {
-                                    appName(from: $0) == name
-                                }
-                                for bundleID in matchingBundleIDs {
-                                    history.removeExcludedApp(bundleID)
-                                }
-                            }) {
+                            Button {
+                                removeExcludedApps(named: name)
+                            } label: {
                                 Image(systemName: "minus.circle.fill")
                                     .foregroundColor(.red)
                             }
                             .buttonStyle(.plain)
                             .help("Remove from exclusion list")
+                            .accessibilityLabel("Remove \(name)")
                         }
-                        .padding(.vertical, 4)
                     }
                 }
-                .padding(8)
+            } header: {
+                Text("Excluded Apps")
+            } footer: {
+                SettingsFooter("Clipboard content copied from these apps is never saved to history.")
             }
-            .frame(height: 200)
-            .background(Color(.controlBackgroundColor).opacity(0.5))
-            .cornerRadius(8)
 
-            // Add new app
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Add App to Exclude")
-                    .font(.system(size: 14, weight: .semibold))
-
-                HStack {
+            Section {
+                HStack(spacing: 8) {
                     Button("Choose Application…") {
                         chooseApplicationToExclude()
                     }
@@ -2573,21 +2669,22 @@ struct SettingsView: View {
                         }
                     }
                 }
-
-                Text("Choose an installed app—no bundle ID lookup required.")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
+            } header: {
+                Text("Add App to Exclude")
+            } footer: {
+                SettingsFooter("Choose an installed app—no bundle ID lookup required.")
             }
-
-            Spacer()
-            }
-            .padding(20)
-            .tabItem {
-                Label("Exclusions", systemImage: "shield")
-            }
-            .tag(1)
         }
-        .frame(width: 560, height: 650)
+        .formStyle(.grouped)
+    }
+
+    private func removeExcludedApps(named name: String) {
+        let matchingBundleIDs = history.excludedApps.filter {
+            appName(from: $0) == name
+        }
+        for bundleID in matchingBundleIDs {
+            history.removeExcludedApp(bundleID)
+        }
     }
 
     private func chooseApplicationToExclude() {
@@ -2654,6 +2751,43 @@ struct EchoCopyApp: App {
 
         // Start monitoring clipboard changes
         monitor.start()
+    }
+}
+
+/// Toggle label with a primary title and a secondary explanation beneath it,
+/// matching the layout of System Settings rows.
+struct SettingsLabel: View {
+    let title: String
+    let detail: String
+
+    init(_ title: String, detail: String) {
+        self.title = title
+        self.detail = detail
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+            Text(detail)
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+struct SettingsFooter: View {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 11))
+            .foregroundColor(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 

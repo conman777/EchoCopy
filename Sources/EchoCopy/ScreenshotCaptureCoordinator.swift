@@ -209,6 +209,7 @@ final class ScreenshotCaptureCoordinator: @unchecked Sendable {
     private let screenshotTargetProvider: () -> String?
     private let destinationDirectoryProvider: () -> URL
     private var pendingCapture: PendingCapture?
+    private var echoCopySavedFiles: [URL: Date] = [:]
 
     init(
         userDefaults: UserDefaults = .standard,
@@ -306,6 +307,24 @@ final class ScreenshotCaptureCoordinator: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Records a screenshot file that EchoCopy itself is writing so the
+    /// fallback folder monitor does not copy the same capture a second time.
+    func recordSavedFile(_ url: URL, now: Date = Date()) {
+        let normalized = url.standardizedFileURL.resolvingSymlinksInPath()
+        lock.lock()
+        echoCopySavedFiles = echoCopySavedFiles.filter { now.timeIntervalSince($0.value) < 60 }
+        echoCopySavedFiles[normalized] = now
+        lock.unlock()
+    }
+
+    func consumeSavedFile(_ url: URL, now: Date = Date()) -> Bool {
+        let normalized = url.standardizedFileURL.resolvingSymlinksInPath()
+        lock.lock()
+        defer { lock.unlock() }
+        echoCopySavedFiles = echoCopySavedFiles.filter { now.timeIntervalSince($0.value) < 60 }
+        return echoCopySavedFiles.removeValue(forKey: normalized) != nil
+    }
+
     var isAutomaticClipboardCaptureEnabled: Bool {
         guard userDefaults.object(
             forKey: Self.automaticClipboardPreferenceKey
@@ -342,7 +361,8 @@ enum ScreenshotFileSaver {
     static func save(
         imageData: Data,
         request: ScreenshotSaveRequest,
-        date: Date = Date()
+        date: Date = Date(),
+        onWillSaveFile: ((URL) -> Void)? = nil
     ) -> SavedScreenshot? {
         let convertedPNGData = pngData(from: imageData)
         let normalizedData = convertedPNGData ?? imageData
@@ -358,6 +378,7 @@ enum ScreenshotFileSaver {
                 .appendingPathExtension(fileExtension)
 
             do {
+                onWillSaveFile?(fileURL)
                 try normalizedData.write(
                     to: fileURL,
                     options: .withoutOverwriting

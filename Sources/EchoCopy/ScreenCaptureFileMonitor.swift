@@ -21,16 +21,19 @@ final class ScreenCaptureFileMonitor: ObservableObject {
     private var generation = 0
     private let defaults: UserDefaults
     private let destination: () -> URL
+    private let shouldIgnore: (URL) -> Bool
     private let onRecording: (URL) async -> Bool
     private let screenshots: Bool
     private var enabledKey: String { screenshots ? ScreenshotCaptureCoordinator.automaticClipboardPreferenceKey : Self.preferenceKey }
 
     init(defaults: UserDefaults = .standard, screenshots: Bool = false,
          destination: @escaping () -> URL = ScreenshotCaptureCoordinator.systemScreenshotDirectory,
+         shouldIgnore: @escaping (URL) -> Bool = { _ in false },
          onRecording: @escaping (URL) async -> Bool) {
         self.defaults = defaults
         self.screenshots = screenshots
         self.destination = destination
+        self.shouldIgnore = shouldIgnore
         self.onRecording = onRecording
     }
 
@@ -161,6 +164,10 @@ final class ScreenCaptureFileMonitor: ObservableObject {
                 }
                 let ready = tracker.update(candidates, now: Date(), stabilityInterval: screenshots ? 0.15 : 3)
                 for candidate in ready {
+                    if shouldIgnore(candidate.url) {
+                        tracker.markCopied(candidate.url)
+                        continue
+                    }
                     let playable: Bool
                     if screenshots {
                         playable = candidate.size <= ClipboardPolicy.maxImageBytes
